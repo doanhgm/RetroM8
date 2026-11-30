@@ -15,10 +15,13 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class CoopWebServer(
     private val system: String,
@@ -33,7 +36,8 @@ class CoopWebServer(
 
     private val latestFrame = AtomicReference<ByteArray?>(null)
     private val frameVersion = AtomicLong(0L)
-    private val frameLock = Object()
+    private val frameLock = ReentrantLock()
+    private val frameCondition = frameLock.newCondition()
 
     private val streamWatchers = AtomicInteger(0)
     private val playerConnections = AtomicInteger(0)
@@ -70,7 +74,7 @@ class CoopWebServer(
         if (!running.getAndSet(false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
-        synchronized(frameLock) { frameLock.notifyAll() }
+        frameLock.withLock { frameCondition.signalAll() }
         activeSockets.forEach { runCatching { it.close() } }
         activeSockets.clear()
         streamWatchers.set(0)
@@ -95,14 +99,14 @@ class CoopWebServer(
         if (!running.get()) return
         latestFrame.set(jpegBytes)
         frameVersion.incrementAndGet()
-        synchronized(frameLock) {
-            frameLock.notifyAll()
+        frameLock.withLock {
+            frameCondition.signalAll()
         }
     }
 
     private fun findLocalIpv4(): String? {
         var fallback: String? = null
-        runCatching {
+        try {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
             while (ifaces.hasMoreElements()) {
                 val nif = ifaces.nextElement()
@@ -120,6 +124,7 @@ class CoopWebServer(
                     }
                 }
             }
+        } catch (_: Exception) {
         }
         return fallback
     }
@@ -185,10 +190,10 @@ class CoopWebServer(
             if (b == -1) return null
             buf.write(b)
             state = when (state) {
-                0 -> if (b == '\r'.code) 1 else 0
-                1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
-                2 -> if (b == '\r'.code) 3 else 0
-                3 -> if (b == '\n'.code) 4 else if (b == '\r'.code) 1 else 0
+                0 -> if (b == 13) 1 else 0
+                1 -> if (b == 10) 2 else if (b == 13) 1 else 0
+                2 -> if (b == 13) 3 else 0
+                3 -> if (b == 10) 4 else if (b == 13) 1 else 0
                 else -> 0
             }
             if (state == 4) {
@@ -215,9 +220,9 @@ class CoopWebServer(
                 var frame: ByteArray? = null
                 var ver = frameVersion.get()
                 if (ver == lastSent || latestFrame.get() == null) {
-                    synchronized(frameLock) {
+                    frameLock.withLock {
                         if (running.get() && frameVersion.get() == lastSent) {
-                            runCatching { frameLock.wait(400L) }
+                            runCatching { frameCondition.await(400L, TimeUnit.MILLISECONDS) }
                         }
                     }
                     ver = frameVersion.get()
@@ -289,9 +294,8 @@ class CoopWebServer(
                 }
 
                 when (opcode) {
-                    0x8 -> break // Close
+                    0x8 -> break
                     0x9 -> {
-                        // Ping -> Pong
                         if (payload.size <= 125) {
                             output.write(0x8A)
                             output.write(payload.size)
