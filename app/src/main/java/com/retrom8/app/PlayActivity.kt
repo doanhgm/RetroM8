@@ -1,16 +1,25 @@
 package com.retrom8.app
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -22,10 +31,13 @@ import androidx.appcompat.app.AppCompatActivity
 import com.swordfish.libretrodroid.GLRetroView
 import com.swordfish.libretrodroid.GLRetroViewData
 import com.swordfish.libretrodroid.Variable
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class PlayActivity : AppCompatActivity() {
 
+    private lateinit var rootView: FrameLayout
     private lateinit var retroView: GLRetroView
     private lateinit var gameContainer: FrameLayout
     private lateinit var leftPanel: LinearLayout
@@ -34,13 +46,29 @@ class PlayActivity : AppCompatActivity() {
     private lateinit var actionPadView: ActionPadView
     private lateinit var btnSizeChip: TextView
     private lateinit var btnPauseChip: TextView
+    private lateinit var btnCoopChip: TextView
+    private lateinit var centerBottomBar: LinearLayout
     private lateinit var pauseOverlay: FrameLayout
+    private lateinit var coopOverlay: FrameLayout
+    private lateinit var coopUrlText: TextView
+    private lateinit var coopStatusText: TextView
+
+    // Lưu các hàng nút để tự co giãn chiều cao & cỡ chữ theo mọi tỷ lệ màn hình
+    private val shoulderRows = mutableListOf<LinearLayout>()
+    private val metaRows = mutableListOf<LinearLayout>()
+    private val bottomChipRows = mutableListOf<LinearLayout>()
+    private val shoulderButtons = mutableListOf<TextView>()
+    private val metaButtons = mutableListOf<TextView>()
+    private val bottomChips = mutableListOf<TextView>()
 
     private val prefs by lazy { getSharedPreferences("retrom8_prefs", MODE_PRIVATE) }
 
     private var system = "NES"
+    private var gameName = "game"
     private var accentColor = Color.parseColor("#FFE53935")
-    // 0 = Vừa (150dp), 1 = To (172dp), 2 = Siêu to (196dp)
+    private var accentHex = "#E53935"
+
+    // 0 = Vừa (M), 1 = To (L), 2 = Siêu to (XL)
     private var padSizeIndex = 0
     // 0 = Vừa khung (không đè phím), 1 = Tràn màn (mờ 65%), 2 = Tràn màn (mờ 40%)
     private var zoomMode = 0
@@ -48,9 +76,34 @@ class PlayActivity : AppCompatActivity() {
     private var isPaused = false
     private var savePrefix = "NES_game"
 
+    // Vùng né tai thỏ / đục lỗ cho các máy tỷ lệ 18:9, 19.5:9, 21:9
+    private var insetLeft = 0
+    private var insetRight = 0
+    private var insetTop = 0
+    private var insetBottom = 0
+
     private val rootDir by lazy { File(Environment.getExternalStorageDirectory(), "RetroM8") }
     private val savesDir by lazy { File(rootDir, "Saves").apply { mkdirs() } }
     private val biosDir by lazy { File(rootDir, "BIOS").apply { mkdirs() } }
+
+    // Chơi 2 người qua Web Realtime
+    private var coopServer: CoopWebServer? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+    private var captureBitmap: Bitmap? = null
+    private val captureBusy = AtomicBoolean(false)
+    private val jpegStream = ByteArrayOutputStream(24_000)
+
+    private val captureRunnable = object : Runnable {
+        override fun run() {
+            val srv = coopServer ?: return
+            if (!srv.isRunning()) return
+            if (!isPaused && srv.hasStreamWatchers() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                captureFrameOnce(srv)
+            }
+            captureHandler?.postDelayed(this, 45L)
+        }
+    }
 
     // Turbo bắn liên thanh cho NES & GBA (nút X -> Turbo A, nút Y -> Turbo B)
     private val turboHandler = Handler(Looper.getMainLooper())
@@ -72,6 +125,12 @@ class PlayActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         hideSystemUI()
 
         padSizeIndex = prefs.getInt("pref_pad_size", 0).coerceIn(0, 2)
@@ -79,14 +138,26 @@ class PlayActivity : AppCompatActivity() {
 
         system = intent.getStringExtra("SYSTEM") ?: "NES"
         val romPath = intent.getStringExtra("ROM_PATH") ?: return finish()
-        val gameName = intent.getStringExtra("GAME_NAME") ?: "game"
+        gameName = intent.getStringExtra("GAME_NAME") ?: "game"
         savePrefix = "${system}_${gameName}"
 
-        accentColor = when (system) {
-            "SNES" -> Color.parseColor("#FF7E57C2")
-            "GBA" -> Color.parseColor("#FF3949AB")
-            "PS1" -> Color.parseColor("#FFD81B60")
-            else -> Color.parseColor("#FFE53935")
+        when (system) {
+            "SNES" -> {
+                accentColor = Color.parseColor("#FF7E57C2")
+                accentHex = "#7E57C2"
+            }
+            "GBA" -> {
+                accentColor = Color.parseColor("#FF3949AB")
+                accentHex = "#3949AB"
+            }
+            "PS1" -> {
+                accentColor = Color.parseColor("#FFD81B60")
+                accentHex = "#D81B60"
+            }
+            else -> {
+                accentColor = Color.parseColor("#FFE53935")
+                accentHex = "#E53935"
+            }
         }
 
         if (system == "PS1") {
@@ -127,10 +198,10 @@ class PlayActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (isPaused) {
-                    resumeGame()
-                } else {
-                    saveSramAndExit()
+                when {
+                    coopOverlay.visibility == View.VISIBLE -> coopOverlay.visibility = View.GONE
+                    isPaused -> resumeGame()
+                    else -> saveSramAndExit()
                 }
             }
         })
@@ -189,12 +260,6 @@ class PlayActivity : AppCompatActivity() {
         )
     }
 
-    private fun panelWidthDp(): Int = when (padSizeIndex) {
-        0 -> 150
-        1 -> 172
-        else -> 196
-    }
-
     private fun padSizeLabel(): String = when (padSizeIndex) {
         0 -> "CỠ: M"
         1 -> "CỠ: L"
@@ -202,8 +267,21 @@ class PlayActivity : AppCompatActivity() {
     }
 
     private fun setupLayout() {
-        val root = FrameLayout(this).apply {
+        rootView = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B0B0D"))
+        }
+
+        // Tự động nhận vùng tai thỏ / đục lỗ trên các máy đời mới
+        rootView.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val cutout = insets.displayCutout
+                insetLeft = cutout?.safeInsetLeft ?: 0
+                insetRight = cutout?.safeInsetRight ?: 0
+                insetTop = cutout?.safeInsetTop ?: 0
+                insetBottom = cutout?.safeInsetBottom ?: 0
+            }
+            rootView.post { updateGameViewport() }
+            insets
         }
 
         // 1. Màn hình game ở giữa
@@ -216,9 +294,7 @@ class PlayActivity : AppCompatActivity() {
                 )
             )
         }
-        root.addView(gameContainer)
-
-        val initPanelW = dp(panelWidthDp())
+        rootView.addView(gameContainer)
 
         // 2. Cụm điều khiển bên trái
         leftPanel = LinearLayout(this).apply {
@@ -226,7 +302,7 @@ class PlayActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(4), dp(6), dp(4), dp(6))
             layoutParams = FrameLayout.LayoutParams(
-                initPanelW,
+                dp(150),
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.START
             )
@@ -234,31 +310,30 @@ class PlayActivity : AppCompatActivity() {
 
         when (system) {
             "PS1" -> {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
-                }
-                row.addView(createHoldKeyButton("L2", KeyEvent.KEYCODE_BUTTON_L2, 1f))
-                row.addView(createHoldKeyButton("L1", KeyEvent.KEYCODE_BUTTON_L1, 1f))
+                val row = createRow(dp(34))
+                val l2 = createHoldKeyButton("L2", KeyEvent.KEYCODE_BUTTON_L2, 1f)
+                val l1 = createHoldKeyButton("L1", KeyEvent.KEYCODE_BUTTON_L1, 1f)
+                shoulderButtons.addAll(listOf(l2, l1))
+                shoulderRows.add(row)
+                row.addView(l2)
+                row.addView(l1)
                 leftPanel.addView(row)
             }
             "SNES", "GBA" -> {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
-                }
-                row.addView(createHoldKeyButton("L", KeyEvent.KEYCODE_BUTTON_L1, 1f))
+                val row = createRow(dp(34))
+                val l = createHoldKeyButton("L", KeyEvent.KEYCODE_BUTTON_L1, 1f)
+                shoulderButtons.add(l)
+                shoulderRows.add(row)
+                row.addView(l)
                 leftPanel.addView(row)
             }
         }
 
-        val selectRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28)).apply {
-                topMargin = dp(4)
-            }
-        }
-        selectRow.addView(createHoldKeyButton("SELECT", KeyEvent.KEYCODE_BUTTON_SELECT, 1f))
+        val selectRow = createRow(dp(28), topMarginPx = dp(4))
+        val btnSelect = createHoldKeyButton("SELECT", KeyEvent.KEYCODE_BUTTON_SELECT, 1f)
+        metaButtons.add(btnSelect)
+        metaRows.add(selectRow)
+        selectRow.addView(btnSelect)
         leftPanel.addView(selectRow)
 
         dpadView = DPadView(this, accentColor) { keyCode, pressed ->
@@ -273,13 +348,14 @@ class PlayActivity : AppCompatActivity() {
         }
         leftPanel.addView(dpadView)
 
-        val leftBottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28))
-        }
-        leftBottom.addView(createActionChip("MENU") { saveSramAndExit() })
-        leftBottom.addView(createActionChip("ZOOM") { cycleZoomMode() })
+        val leftBottom = createRow(dp(28))
+        val btnMenu = createActionChip("MENU") { saveSramAndExit() }
+        val btnZoom = createActionChip("ZOOM") { cycleZoomMode() }
         btnSizeChip = createActionChip(padSizeLabel()) { cyclePadSize() }
+        bottomChips.addAll(listOf(btnMenu, btnZoom, btnSizeChip))
+        bottomChipRows.add(leftBottom)
+        leftBottom.addView(btnMenu)
+        leftBottom.addView(btnZoom)
         leftBottom.addView(btnSizeChip)
         leftPanel.addView(leftBottom)
 
@@ -289,7 +365,7 @@ class PlayActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(4), dp(6), dp(4), dp(6))
             layoutParams = FrameLayout.LayoutParams(
-                initPanelW,
+                dp(150),
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.END
             )
@@ -297,31 +373,30 @@ class PlayActivity : AppCompatActivity() {
 
         when (system) {
             "PS1" -> {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
-                }
-                row.addView(createHoldKeyButton("R1", KeyEvent.KEYCODE_BUTTON_R1, 1f))
-                row.addView(createHoldKeyButton("R2", KeyEvent.KEYCODE_BUTTON_R2, 1f))
+                val row = createRow(dp(34))
+                val r1 = createHoldKeyButton("R1", KeyEvent.KEYCODE_BUTTON_R1, 1f)
+                val r2 = createHoldKeyButton("R2", KeyEvent.KEYCODE_BUTTON_R2, 1f)
+                shoulderButtons.addAll(listOf(r1, r2))
+                shoulderRows.add(row)
+                row.addView(r1)
+                row.addView(r2)
                 rightPanel.addView(row)
             }
             "SNES", "GBA" -> {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
-                }
-                row.addView(createHoldKeyButton("R", KeyEvent.KEYCODE_BUTTON_R1, 1f))
+                val row = createRow(dp(34))
+                val r = createHoldKeyButton("R", KeyEvent.KEYCODE_BUTTON_R1, 1f)
+                shoulderButtons.add(r)
+                shoulderRows.add(row)
+                row.addView(r)
                 rightPanel.addView(row)
             }
         }
 
-        val startRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28)).apply {
-                topMargin = dp(4)
-            }
-        }
-        startRow.addView(createHoldKeyButton("START", KeyEvent.KEYCODE_BUTTON_START, 1f))
+        val startRow = createRow(dp(28), topMarginPx = dp(4))
+        val btnStart = createHoldKeyButton("START", KeyEvent.KEYCODE_BUTTON_START, 1f)
+        metaButtons.add(btnStart)
+        metaRows.add(startRow)
+        startRow.addView(btnStart)
         rightPanel.addView(startRow)
 
         actionPadView = ActionPadView(this, system) { btn, pressed ->
@@ -333,22 +408,23 @@ class PlayActivity : AppCompatActivity() {
         }
         rightPanel.addView(actionPadView)
 
-        val rightBottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28))
-        }
-        rightBottom.addView(createActionChip("SAVE") { saveState() })
-        rightBottom.addView(createActionChip("LOAD") { loadState() })
-        rightBottom.addView(createActionChip("2X") { toggleFastForward() })
+        val rightBottom = createRow(dp(28))
+        val btnSave = createActionChip("SAVE") { saveState() }
+        val btnLoad = createActionChip("LOAD") { loadState() }
+        val btnFast = createActionChip("2X") { toggleFastForward() }
+        bottomChips.addAll(listOf(btnSave, btnLoad, btnFast))
+        bottomChipRows.add(rightBottom)
+        rightBottom.addView(btnSave)
+        rightBottom.addView(btnLoad)
+        rightBottom.addView(btnFast)
         rightPanel.addView(rightBottom)
 
-        // 4. Nút PAUSE nằm gọn ở chính giữa cạnh dưới
-        btnPauseChip = createActionChip("⏸ PAUSE") { pauseGame() }.apply {
-            textSize = 10f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+        // 4. Cụm nút PAUSE + 2P nằm gọn ở chính giữa cạnh dưới
+        centerBottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(
-                dp(80),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
                 dp(28),
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
@@ -356,16 +432,48 @@ class PlayActivity : AppCompatActivity() {
             }
         }
 
-        // 5. Màn hình phủ khi tạm dừng
+        btnPauseChip = createActionChip("⏸ PAUSE") { pauseGame() }.apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(dp(74), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+        }
+        btnCoopChip = createActionChip("👥 2P") { openCoopDialog() }.apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+        }
+        bottomChips.addAll(listOf(btnPauseChip, btnCoopChip))
+        centerBottomBar.addView(btnPauseChip)
+        centerBottomBar.addView(btnCoopChip)
+
+        // 5. Màn hình phủ Tạm dừng & Phòng chơi 2 người
         pauseOverlay = buildPauseOverlay()
+        coopOverlay = buildCoopOverlay()
 
-        root.addView(leftPanel)
-        root.addView(rightPanel)
-        root.addView(btnPauseChip)
-        root.addView(pauseOverlay)
-        setContentView(root)
+        rootView.addView(leftPanel)
+        rootView.addView(rightPanel)
+        rootView.addView(centerBottomBar)
+        rootView.addView(pauseOverlay)
+        rootView.addView(coopOverlay)
+        setContentView(rootView)
 
-        root.post { updateGameViewport() }
+        rootView.post { updateGameViewport() }
+    }
+
+    private fun createRow(heightPx: Int, topMarginPx: Int = 0): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                heightPx
+            ).apply {
+                topMargin = topMarginPx
+            }
+        }
     }
 
     private fun buildPauseOverlay(): FrameLayout {
@@ -399,53 +507,17 @@ class PlayActivity : AppCompatActivity() {
         val heading = TextView(this).apply {
             text = "⏸  TẠM DỪNG"
             setTextColor(Color.WHITE)
-            textSize = 17f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(14))
         }
 
-        val btnResume = TextView(this).apply {
-            text = "▶  TIẾP TỤC"
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = GradientDrawable().apply {
-                setColor(accentColor)
-                cornerRadius = dp(10).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-            setOnClickListener {
-                hapticTick()
-                resumeGame()
-            }
+        val btnResume = createDialogButton("▶  TIẾP TỤC", accentColor, Color.WHITE) {
+            resumeGame()
         }
-
-        val btnExit = TextView(this).apply {
-            text = "🚪  THOÁT GAME"
-            setTextColor(Color.parseColor("#D8D8E4"))
-            textSize = 13.5f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF252530"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(1, Color.parseColor("#FF3E3E4C"))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener {
-                hapticTick()
-                saveSramAndExit()
-            }
+        val btnExit = createDialogButton("🚪  THOÁT GAME", Color.parseColor("#FF252530"), Color.parseColor("#D8D8E4")) {
+            saveSramAndExit()
         }
 
         card.addView(heading)
@@ -453,6 +525,315 @@ class PlayActivity : AppCompatActivity() {
         card.addView(btnExit)
         overlay.addView(card)
         return overlay
+    }
+
+    private fun buildCoopOverlay(): FrameLayout {
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#CC0A0A0F"))
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(16), dp(20), dp(14))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F5171722"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(2, Color.parseColor("#FF22C55E"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                dp(330),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+
+        val title = TextView(this).apply {
+            text = if (system == "GBA") "📺  XEM CHUNG QUA WEB" else "👥  CHƠI 2 NGƯỜI QUA WEB"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(6))
+        }
+
+        val desc = TextView(this).apply {
+            text = if (system == "GBA") {
+                "GBA chỉ có 1 tay cầm. Máy 2 mở link trên trình duyệt để xem chung realtime."
+            } else {
+                "Máy 2 cần chung Wi-Fi (hoặc bắt Wi-Fi phát từ máy này), mở link dưới trên Chrome/Safari là chơi ngay P2."
+            }
+            setTextColor(Color.parseColor("#B8B8C8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        coopUrlText = TextView(this).apply {
+            text = "http://..."
+            setTextColor(Color.parseColor("#FF4ADE80"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF0D0D14"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(1, Color.parseColor("#FF323244"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+
+        coopStatusText = TextView(this).apply {
+            text = "⏳ Đang chờ người chơi 2 vào link..."
+            setTextColor(Color.parseColor("#E2E2F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+
+        val btnShare = createDialogButton("📤 CHIA SẺ", Color.parseColor("#FF16A34A"), Color.WHITE) {
+            shareCoopLink()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(4)
+            }
+        }
+
+        val btnCopy = createDialogButton("📋 SAO CHÉP", Color.parseColor("#FF2563EB"), Color.WHITE) {
+            copyCoopLink()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(4)
+            }
+        }
+        actionRow.addView(btnShare)
+        actionRow.addView(btnCopy)
+
+        val closeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val btnStopCoop = createDialogButton("⏹ TẮT 2P", Color.parseColor("#FF3B1F26"), Color.parseColor("#FFFCA5A5")) {
+            stopCoopServer()
+            coopOverlay.visibility = View.GONE
+            Toast.makeText(this, "Đã tắt phòng chơi 2 người", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(4)
+            }
+        }
+
+        val btnKeepPlay = createDialogButton("▶ VÀO GAME", Color.parseColor("#FF282834"), Color.WHITE) {
+            coopOverlay.visibility = View.GONE
+            hideSystemUI()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(4)
+            }
+        }
+        closeRow.addView(btnStopCoop)
+        closeRow.addView(btnKeepPlay)
+
+        card.addView(title)
+        card.addView(desc)
+        card.addView(coopUrlText)
+        card.addView(coopStatusText)
+        card.addView(actionRow)
+        card.addView(closeRow)
+        overlay.addView(card)
+        return overlay
+    }
+
+    private fun createDialogButton(
+        label: String,
+        bgColor: Int,
+        textColor: Int,
+        onClick: () -> Unit
+    ): TextView {
+        return TextView(this).apply {
+            text = label
+            maxLines = 1
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = GradientDrawable().apply {
+                setColor(bgColor)
+                cornerRadius = dp(9).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+            setOnClickListener {
+                hapticTick()
+                onClick()
+            }
+        }
+    }
+
+    private fun openCoopDialog() {
+        val srv = ensureCoopServerStarted()
+        if (srv == null) {
+            Toast.makeText(this, "Không mở được cổng mạng nội bộ", Toast.LENGTH_SHORT).show()
+            return
+        }
+        coopUrlText.text = srv.getUrl()
+        updateCoopUiStatus(srv.playerCount())
+        coopOverlay.visibility = View.VISIBLE
+    }
+
+    private fun ensureCoopServerStarted(): CoopWebServer? {
+        coopServer?.let { if (it.isRunning()) return it }
+
+        val server = CoopWebServer(
+            system = system,
+            gameName = gameName,
+            accentHex = accentHex,
+            onP2Key = { keyCode, pressed ->
+                if (!isPaused && system != "GBA") {
+                    val action = if (pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                    retroView.sendKeyEvent(action, keyCode, 1)
+                }
+            },
+            onPlayerCountChanged = { count ->
+                runOnUiThread {
+                    updateCoopUiStatus(count)
+                    val msg = if (count > 0) "Người chơi 2 đã vào phòng!" else "Người chơi 2 đã thoát"
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+        if (server.start() == null) return null
+        coopServer = server
+        startCaptureLoop()
+        updateCoopChipStyle(running = true, connected = false)
+        return server
+    }
+
+    private fun startCaptureLoop() {
+        if (captureThread != null) return
+        val capW = if (system == "GBA") 360 else 320
+        val capH = 240
+        captureBitmap = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
+        captureThread = HandlerThread("RetroM8-CoopCapture").apply { start() }
+        captureHandler = Handler(captureThread!!.looper)
+        captureHandler?.postDelayed(captureRunnable, 120L)
+    }
+
+    private fun captureFrameOnce(srv: CoopWebServer) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val bmp = captureBitmap ?: return
+        val handler = captureHandler ?: return
+        if (!retroView.isAttachedToWindow || retroView.width <= 0 || retroView.height <= 0) return
+        if (!retroView.holder.surface.isValid) return
+        if (!captureBusy.compareAndSet(false, true)) return
+
+        runCatching {
+            PixelCopy.request(retroView, bmp, { result ->
+                try {
+                    if (result == PixelCopy.SUCCESS && srv.isRunning()) {
+                        jpegStream.reset()
+                        if (bmp.compress(Bitmap.CompressFormat.JPEG, 55, jpegStream)) {
+                            srv.pushFrame(jpegStream.toByteArray())
+                        }
+                    }
+                } finally {
+                    captureBusy.set(false)
+                }
+            }, handler)
+        }.onFailure {
+            captureBusy.set(false)
+        }
+    }
+
+    private fun stopCoopServer() {
+        captureHandler?.removeCallbacks(captureRunnable)
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
+        captureBitmap?.recycle()
+        captureBitmap = null
+        captureBusy.set(false)
+
+        coopServer?.stop()
+        coopServer = null
+        updateCoopChipStyle(running = false, connected = false)
+    }
+
+    private fun updateCoopUiStatus(playerCount: Int) {
+        val running = coopServer?.isRunning() == true
+        coopStatusText.text = if (playerCount > 0) {
+            "🟢 Đã kết nối $playerCount thiết bị P2 — sẵn sàng chiến!"
+        } else {
+            "⏳ Đang chờ người chơi 2 mở link trên trình duyệt..."
+        }
+        updateCoopChipStyle(running = running, connected = playerCount > 0)
+    }
+
+    private fun updateCoopChipStyle(running: Boolean, connected: Boolean) {
+        btnCoopChip.text = when {
+            connected -> "👥 2P ●"
+            running -> "👥 2P"
+            else -> "👥 2P"
+        }
+        btnCoopChip.background = GradientDrawable().apply {
+            val bg = when {
+                connected -> Color.parseColor("#CC15803D")
+                running -> Color.parseColor("#CC1D4ED8")
+                else -> Color.parseColor("#AA1B1B22")
+            }
+            val stroke = if (connected) Color.parseColor("#FF4ADE80") else Color.parseColor("#FF383844")
+            setColor(bg)
+            cornerRadius = 10f
+            setStroke(1, stroke)
+        }
+    }
+
+    private fun shareCoopLink() {
+        val url = coopServer?.getUrl() ?: return
+        val shareText = "Vào link này chơi 2 người game $gameName ($system) cùng tôi (mở bằng Chrome/Safari, cùng Wi-Fi): $url"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Chơi 2 người RetroM8")
+            putExtra(Intent.EXTRA_TEXT, shareText)
+        }
+        runCatching {
+            startActivity(Intent.createChooser(intent, "Gửi link chơi 2 người"))
+        }.onFailure {
+            copyCoopLink()
+        }
+    }
+
+    private fun copyCoopLink() {
+        val url = coopServer?.getUrl() ?: return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("RetroM8 2P Link", url))
+        Toast.makeText(this, "Đã chép link: $url", Toast.LENGTH_SHORT).show()
     }
 
     private fun pauseGame() {
@@ -540,8 +921,9 @@ class PlayActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = label
             maxLines = 1
+            includeFontPadding = false
             setTextColor(Color.WHITE)
-            textSize = 11f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             gravity = Gravity.CENTER
             background = normalBg
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
@@ -569,8 +951,9 @@ class PlayActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = label
             maxLines = 1
+            includeFontPadding = false
             setTextColor(Color.parseColor("#D0D0DC"))
-            textSize = 9f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#AA1B1B22"))
@@ -588,32 +971,83 @@ class PlayActivity : AppCompatActivity() {
     }
 
     private fun updateGameViewport() {
-        val screenW = resources.displayMetrics.widthPixels
-        val screenH = resources.displayMetrics.heightPixels
+        val screenW = rootView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val screenH = rootView.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val usableW = (screenW - insetLeft - insetRight).coerceAtLeast(1)
+        val usableH = (screenH - insetTop - insetBottom).coerceAtLeast(1)
         val aspect = if (system == "GBA") 3f / 2f else 4f / 3f
 
-        // Cập nhật chiều rộng 2 cụm điều khiển
-        val panelW = minOf(dp(panelWidthDp()), (screenW * 0.34f).toInt())
-        (leftPanel.layoutParams as FrameLayout.LayoutParams).width = panelW
-        (rightPanel.layoutParams as FrameLayout.LayoutParams).width = panelW
+        // 1. Tự căn chiều cao hàng nút & cỡ font theo cạnh ngắn màn hình (chuẩn cho mọi máy 16:9 -> 21:9)
+        val shoulderH = (usableH * 0.095f).toInt().coerceIn(dp(28), dp(46))
+        val metaH = (usableH * 0.080f).toInt().coerceIn(dp(24), dp(38))
+        val chipH = (usableH * 0.078f).toInt().coerceIn(dp(24), dp(36))
+
+        val shoulderFontPx = (shoulderH * 0.35f).coerceIn(dp(9).toFloat(), dp(15).toFloat())
+        val metaFontPx = (metaH * 0.37f).coerceIn(dp(8).toFloat(), dp(14).toFloat())
+        val chipFontPx = (chipH * 0.34f).coerceIn(dp(7).toFloat(), dp(12).toFloat())
+
+        shoulderRows.forEach { it.layoutParams.height = shoulderH; it.requestLayout() }
+        metaRows.forEach { it.layoutParams.height = metaH; it.requestLayout() }
+        bottomChipRows.forEach { it.layoutParams.height = chipH; it.requestLayout() }
+
+        shoulderButtons.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, shoulderFontPx) }
+        metaButtons.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, metaFontPx) }
+        bottomChips.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, chipFontPx) }
+
+        val pauseW = (chipH * 2.65f).toInt()
+        val coopW = (chipH * 2.25f).toInt()
+        (btnPauseChip.layoutParams as LinearLayout.LayoutParams).width = pauseW
+        (btnCoopChip.layoutParams as LinearLayout.LayoutParams).width = coopW
+        (centerBottomBar.layoutParams as FrameLayout.LayoutParams).apply {
+            height = chipH
+            bottomMargin = insetBottom + dp(6)
+        }
+        centerBottomBar.requestLayout()
+
+        // 2. Tự căn chiều rộng 2 cụm phím theo tỷ lệ cạnh ngắn (màn dài 19.5:9 / 21:9 đặt hẳn ngoài dải đen)
+        val panelRatio = when (padSizeIndex) {
+            0 -> 0.42f
+            1 -> 0.48f
+            else -> 0.54f
+        }
+        val desiredPanelW = (usableH * panelRatio).toInt()
+        val maxPanelW = (usableW * 0.34f).toInt()
+        val panelW = desiredPanelW.coerceIn(dp(124), maxPanelW)
+
+        (leftPanel.layoutParams as FrameLayout.LayoutParams).apply {
+            width = panelW
+            leftMargin = insetLeft
+            topMargin = insetTop
+            bottomMargin = insetBottom
+        }
+        (rightPanel.layoutParams as FrameLayout.LayoutParams).apply {
+            width = panelW
+            rightMargin = insetRight
+            topMargin = insetTop
+            bottomMargin = insetBottom
+        }
         leftPanel.requestLayout()
         rightPanel.requestLayout()
         dpadView.invalidate()
         actionPadView.invalidate()
 
-        val (targetW, targetH) = if (zoomMode != 0) {
-            val h = screenH
-            val w = minOf(screenW, (h * aspect).toInt())
-            w to h
+        // 3. Căn khung hình game sạch sẽ giữa 2 cụm phím và phía trên thanh PAUSE/2P
+        val bottomReserve = chipH + dp(14)
+        val (targetW, targetH, bottomOffset) = if (zoomMode != 0) {
+            val h = usableH
+            val w = minOf(usableW, (h * aspect).toInt())
+            Triple(w, h, 0)
         } else {
-            // Vừa khít khoảng trống giữa 2 cụm phím và không bị nút PAUSE ở dưới che
-            val availW = (screenW - panelW * 2 - dp(8)).coerceAtLeast(dp(120))
-            val availH = (screenH - dp(76)).coerceAtLeast(dp(120))
+            val availW = (usableW - panelW * 2 - dp(8)).coerceAtLeast(dp(120))
+            val availH = (usableH - bottomReserve).coerceAtLeast(dp(120))
             val hFromW = (availW / aspect).toInt()
-            if (hFromW <= availH) availW to hFromW else (availH * aspect).toInt() to availH
+            val (w, h) = if (hFromW <= availH) availW to hFromW else (availH * aspect).toInt() to availH
+            Triple(w, h, bottomReserve / 2)
         }
 
-        gameContainer.layoutParams = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
+        gameContainer.layoutParams = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER).apply {
+            bottomMargin = bottomOffset
+        }
 
         val alpha = when (zoomMode) {
             1 -> 0.65f
@@ -622,7 +1056,7 @@ class PlayActivity : AppCompatActivity() {
         }
         leftPanel.alpha = alpha
         rightPanel.alpha = alpha
-        btnPauseChip.alpha = alpha
+        centerBottomBar.alpha = alpha
     }
 
     private fun cyclePadSize() {
@@ -686,6 +1120,7 @@ class PlayActivity : AppCompatActivity() {
     }
 
     private fun saveSramAndExit() {
+        stopCoopServer()
         runCatching {
             val sram = retroView.serializeSRAM()
             if (sram.isNotEmpty()) {
@@ -706,6 +1141,7 @@ class PlayActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopCoopServer()
         turboHandler.removeCallbacks(turboRunnable)
         super.onDestroy()
     }
