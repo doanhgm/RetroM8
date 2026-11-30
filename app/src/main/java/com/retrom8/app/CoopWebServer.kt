@@ -337,11 +337,16 @@ class CoopWebServer(
     }
 
     private fun escapeHtml(s: String): String {
-        return s.replace("&", "&")
-            .replace("<", "<")
-            .replace(">", ">")
-            .replace('"'.toString(), """)
-            .replace("'", "'")
+        val out = StringBuilder(s.length)
+        for (ch in s) {
+            val code = ch.code
+            if (code == 34 || code == 38 || code == 39 || code == 60 || code == 62) {
+                out.append(' ')
+            } else {
+                out.append(ch)
+            }
+        }
+        return out.toString()
     }
 
     private fun buildControllerHtml(): String {
