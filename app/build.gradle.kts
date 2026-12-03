@@ -10,12 +10,13 @@ android {
     defaultConfig {
         applicationId = "com.retrom8.app"
         minSdk = 23
-        targetSdk = 29 // Tối ưu đọc ROM trực tiếp từ bộ nhớ trên Android 10
-        versionCode = 1
-        versionName = "1.0"
+        targetSdk = 29
+        versionCode = 2
+        versionName = "2.0"
 
         ndk {
-            abiFilters += "armeabi-v7a" // Chỉ đóng gói 32-bit cho HTC M8 để nhẹ APK
+            abiFilters.add("armeabi-v7a")
+            abiFilters.add("arm64-v8a")
         }
     }
 
@@ -27,7 +28,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true // Bắt buộc để Libretro load .so trên Android 10
+            useLegacyPackaging = true
         }
     }
 
