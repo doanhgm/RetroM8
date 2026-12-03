@@ -71,7 +71,6 @@ class PlayActivity : AppCompatActivity() {
 
     private var padSizeIndex = 0
     private var zoomMode = 0
-    // 0 = Mượt (480p JPEG), 1 = Nét (720p JPEG), 2 = Max màu (PNG RGB)
     @Volatile
     private var streamQualityMode = 1
     private var isFastForward = false
@@ -87,7 +86,6 @@ class PlayActivity : AppCompatActivity() {
     private val savesDir by lazy { File(rootDir, "Saves").apply { mkdirs() } }
     private val biosDir by lazy { File(rootDir, "BIOS").apply { mkdirs() } }
 
-    // Chơi 2 người qua Web Realtime
     private var coopServer: CoopWebServer? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
@@ -790,7 +788,7 @@ class PlayActivity : AppCompatActivity() {
 
     private fun startCaptureLoop() {
         if (captureThread != null) return
-        captureThread = HandlerThread("RetroM8-CoopCapture").apply { start() }
+        captureThread = HandlerThread("RetroBox-CoopCapture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
         captureHandler?.postDelayed(captureRunnable, 120L)
     }
@@ -883,10 +881,10 @@ class PlayActivity : AppCompatActivity() {
 
     private fun shareCoopLink() {
         val url = coopServer?.getUrl() ?: return
-        val shareText = "Vào link này chơi 2 người game $gameName ($system) cùng tôi (mở bằng Chrome/Safari, cùng Wi-Fi): $url"
+        val shareText = "Vào link này chơi 2 người game $gameName ($system) trên RetroBox (mở bằng Safari/Chrome, cùng Wi-Fi): $url"
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Chơi 2 người RetroM8")
+            putExtra(Intent.EXTRA_SUBJECT, "Chơi 2 người RetroBox")
             putExtra(Intent.EXTRA_TEXT, shareText)
         }
         runCatching {
@@ -899,7 +897,7 @@ class PlayActivity : AppCompatActivity() {
     private fun copyCoopLink() {
         val url = coopServer?.getUrl() ?: return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("RetroM8 2P Link", url))
+        cm.setPrimaryClip(ClipData.newPlainText("RetroBox 2P Link", url))
         Toast.makeText(this, "Đã chép link: $url", Toast.LENGTH_SHORT).show()
     }
 
