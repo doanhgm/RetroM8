@@ -47,13 +47,14 @@ class PlayActivity : AppCompatActivity() {
     private lateinit var btnSizeChip: TextView
     private lateinit var btnPauseChip: TextView
     private lateinit var btnCoopChip: TextView
+    private lateinit var btnQualityChip: TextView
     private lateinit var centerBottomBar: LinearLayout
     private lateinit var pauseOverlay: FrameLayout
     private lateinit var coopOverlay: FrameLayout
     private lateinit var coopUrlText: TextView
     private lateinit var coopStatusText: TextView
+    private lateinit var coopQualityBtn: TextView
 
-    // Lưu các hàng nút để tự co giãn chiều cao & cỡ chữ theo mọi tỷ lệ màn hình
     private val shoulderRows = mutableListOf<LinearLayout>()
     private val metaRows = mutableListOf<LinearLayout>()
     private val bottomChipRows = mutableListOf<LinearLayout>()
@@ -68,15 +69,15 @@ class PlayActivity : AppCompatActivity() {
     private var accentColor = Color.parseColor("#FFE53935")
     private var accentHex = "#E53935"
 
-    // 0 = Vừa (M), 1 = To (L), 2 = Siêu to (XL)
     private var padSizeIndex = 0
-    // 0 = Vừa khung (không đè phím), 1 = Tràn màn (mờ 65%), 2 = Tràn màn (mờ 40%)
     private var zoomMode = 0
+    // 0 = Mượt (480p JPEG), 1 = Nét (720p JPEG), 2 = Max màu (PNG RGB)
+    @Volatile
+    private var streamQualityMode = 1
     private var isFastForward = false
     private var isPaused = false
     private var savePrefix = "NES_game"
 
-    // Vùng né tai thỏ / đục lỗ cho các máy tỷ lệ 18:9, 19.5:9, 21:9
     private var insetLeft = 0
     private var insetRight = 0
     private var insetTop = 0
@@ -92,7 +93,7 @@ class PlayActivity : AppCompatActivity() {
     private var captureHandler: Handler? = null
     private var captureBitmap: Bitmap? = null
     private val captureBusy = AtomicBoolean(false)
-    private val jpegStream = ByteArrayOutputStream(24_000)
+    private val frameStream = ByteArrayOutputStream(131_072)
 
     private val captureRunnable = object : Runnable {
         override fun run() {
@@ -101,11 +102,15 @@ class PlayActivity : AppCompatActivity() {
             if (!isPaused && srv.hasStreamWatchers() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 captureFrameOnce(srv)
             }
-            captureHandler?.postDelayed(this, 45L)
+            val delayMs = when (streamQualityMode) {
+                0 -> 42L
+                1 -> 55L
+                else -> 75L
+            }
+            captureHandler?.postDelayed(this, delayMs)
         }
     }
 
-    // Turbo bắn liên thanh cho NES & GBA (nút X -> Turbo A, nút Y -> Turbo B)
     private val turboHandler = Handler(Looper.getMainLooper())
     private var turboAActive = false
     private var turboBActive = false
@@ -135,6 +140,7 @@ class PlayActivity : AppCompatActivity() {
 
         padSizeIndex = prefs.getInt("pref_pad_size", 0).coerceIn(0, 2)
         zoomMode = prefs.getInt("pref_zoom_mode_v2", 0).coerceIn(0, 2)
+        streamQualityMode = prefs.getInt("pref_coop_quality", 1).coerceIn(0, 2)
 
         system = intent.getStringExtra("SYSTEM") ?: "NES"
         val romPath = intent.getStringExtra("ROM_PATH") ?: return finish()
@@ -266,12 +272,23 @@ class PlayActivity : AppCompatActivity() {
         else -> "CỠ: XL"
     }
 
+    private fun qualityShortLabel(mode: Int): String = when (mode) {
+        0 -> "🎬 MƯỢT"
+        1 -> "🎬 NÉT"
+        else -> "🎬 MAX"
+    }
+
+    private fun qualityDialogLabel(mode: Int): String = when (mode) {
+        0 -> "🎬 CHẤT LƯỢNG: MƯỢT (480p)"
+        1 -> "🎬 CHẤT LƯỢNG: NÉT (720p)"
+        else -> "🎬 CHẤT LƯỢNG: MAX MÀU (PNG)"
+    }
+
     private fun setupLayout() {
         rootView = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B0B0D"))
         }
 
-        // Tự động nhận vùng tai thỏ / đục lỗ trên các máy đời mới
         rootView.setOnApplyWindowInsetsListener { _, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val cutout = insets.displayCutout
@@ -284,7 +301,6 @@ class PlayActivity : AppCompatActivity() {
             insets
         }
 
-        // 1. Màn hình game ở giữa
         gameContainer = FrameLayout(this).apply {
             addView(
                 retroView,
@@ -296,7 +312,6 @@ class PlayActivity : AppCompatActivity() {
         }
         rootView.addView(gameContainer)
 
-        // 2. Cụm điều khiển bên trái
         leftPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -359,7 +374,6 @@ class PlayActivity : AppCompatActivity() {
         leftBottom.addView(btnSizeChip)
         leftPanel.addView(leftBottom)
 
-        // 3. Cụm điều khiển bên phải
         rightPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -419,7 +433,6 @@ class PlayActivity : AppCompatActivity() {
         rightBottom.addView(btnFast)
         rightPanel.addView(rightBottom)
 
-        // 4. Cụm nút PAUSE + 2P nằm gọn ở chính giữa cạnh dưới
         centerBottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -436,21 +449,29 @@ class PlayActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(dp(74), LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                setMargins(dp(3), 0, dp(3), 0)
+                setMargins(dp(2), 0, dp(2), 0)
             }
         }
         btnCoopChip = createActionChip("👥 2P") { openCoopDialog() }.apply {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                setMargins(dp(3), 0, dp(3), 0)
+                setMargins(dp(2), 0, dp(2), 0)
             }
         }
-        bottomChips.addAll(listOf(btnPauseChip, btnCoopChip))
+        btnQualityChip = createActionChip(qualityShortLabel(streamQualityMode)) { cycleStreamQuality() }.apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFFDE68A"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+        }
+        bottomChips.addAll(listOf(btnPauseChip, btnCoopChip, btnQualityChip))
         centerBottomBar.addView(btnPauseChip)
         centerBottomBar.addView(btnCoopChip)
+        centerBottomBar.addView(btnQualityChip)
 
-        // 5. Màn hình phủ Tạm dừng & Phòng chơi 2 người
         pauseOverlay = buildPauseOverlay()
         coopOverlay = buildCoopOverlay()
 
@@ -542,14 +563,14 @@ class PlayActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(16), dp(20), dp(14))
+            setPadding(dp(18), dp(14), dp(18), dp(12))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F5171722"))
                 cornerRadius = dp(14).toFloat()
                 setStroke(2, Color.parseColor("#FF22C55E"))
             }
             layoutParams = FrameLayout.LayoutParams(
-                dp(330),
+                dp(340),
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             )
@@ -558,31 +579,31 @@ class PlayActivity : AppCompatActivity() {
         val title = TextView(this).apply {
             text = if (system == "GBA") "📺  XEM CHUNG QUA WEB" else "👥  CHƠI 2 NGƯỜI QUA WEB"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, dp(4))
         }
 
         val desc = TextView(this).apply {
             text = if (system == "GBA") {
                 "GBA chỉ có 1 tay cầm. Máy 2 mở link trên trình duyệt để xem chung realtime."
             } else {
-                "Máy 2 cần chung Wi-Fi (hoặc bắt Wi-Fi phát từ máy này), mở link dưới trên Chrome/Safari là chơi ngay P2."
+                "Máy 2 cần chung Wi-Fi (hoặc bắt Wi-Fi phát từ máy này), mở link dưới trên Safari/Chrome là chơi P2."
             }
             setTextColor(Color.parseColor("#B8B8C8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
 
         coopUrlText = TextView(this).apply {
             text = "http://..."
             setTextColor(Color.parseColor("#FF4ADE80"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FF0D0D14"))
                 cornerRadius = dp(8).toFloat()
@@ -591,15 +612,23 @@ class PlayActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(6) }
         }
 
         coopStatusText = TextView(this).apply {
             text = "⏳ Đang chờ người chơi 2 vào link..."
             setTextColor(Color.parseColor("#E2E2F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        coopQualityBtn = createDialogButton(
+            qualityDialogLabel(streamQualityMode),
+            Color.parseColor("#FF3B2F14"),
+            Color.parseColor("#FFFDE68A")
+        ) {
+            cycleStreamQuality()
         }
 
         val actionRow = LinearLayout(this).apply {
@@ -607,7 +636,7 @@ class PlayActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(6) }
         }
 
         val btnShare = createDialogButton("📤 CHIA SẺ", Color.parseColor("#FF16A34A"), Color.WHITE) {
@@ -661,6 +690,7 @@ class PlayActivity : AppCompatActivity() {
         card.addView(desc)
         card.addView(coopUrlText)
         card.addView(coopStatusText)
+        card.addView(coopQualityBtn)
         card.addView(actionRow)
         card.addView(closeRow)
         overlay.addView(card)
@@ -677,10 +707,10 @@ class PlayActivity : AppCompatActivity() {
             text = label
             maxLines = 1
             setTextColor(textColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(8), dp(9), dp(8), dp(9))
             background = GradientDrawable().apply {
                 setColor(bgColor)
                 cornerRadius = dp(9).toFloat()
@@ -688,7 +718,7 @@ class PlayActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(6) }
             setOnClickListener {
                 hapticTick()
                 onClick()
@@ -703,6 +733,7 @@ class PlayActivity : AppCompatActivity() {
             return
         }
         coopUrlText.text = srv.getUrl()
+        updateQualityUi()
         updateCoopUiStatus(srv.playerCount())
         coopOverlay.visibility = View.VISIBLE
     }
@@ -714,6 +745,7 @@ class PlayActivity : AppCompatActivity() {
             system = system,
             gameName = gameName,
             accentHex = accentHex,
+            initialQuality = streamQualityMode,
             onP2Key = { keyCode, pressed ->
                 if (!isPaused && system != "GBA") {
                     val action = if (pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
@@ -726,6 +758,14 @@ class PlayActivity : AppCompatActivity() {
                     val msg = if (count > 0) "Người chơi 2 đã vào phòng!" else "Người chơi 2 đã thoát"
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
+            },
+            onQualityChanged = { mode ->
+                streamQualityMode = mode.coerceIn(0, 2)
+                prefs.edit().putInt("pref_coop_quality", streamQualityMode).apply()
+                runOnUiThread {
+                    updateQualityUi()
+                    Toast.makeText(this, qualityDialogLabel(streamQualityMode), Toast.LENGTH_SHORT).show()
+                }
             }
         )
         if (server.start() == null) return null
@@ -735,11 +775,21 @@ class PlayActivity : AppCompatActivity() {
         return server
     }
 
+    private fun cycleStreamQuality() {
+        streamQualityMode = (streamQualityMode + 1) % 3
+        prefs.edit().putInt("pref_coop_quality", streamQualityMode).apply()
+        updateQualityUi()
+        coopServer?.setQualityMode(streamQualityMode)
+        Toast.makeText(this, qualityDialogLabel(streamQualityMode), Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateQualityUi() {
+        btnQualityChip.text = qualityShortLabel(streamQualityMode)
+        coopQualityBtn.text = qualityDialogLabel(streamQualityMode)
+    }
+
     private fun startCaptureLoop() {
         if (captureThread != null) return
-        val capW = if (system == "GBA") 360 else 320
-        val capH = 240
-        captureBitmap = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
         captureThread = HandlerThread("RetroM8-CoopCapture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
         captureHandler?.postDelayed(captureRunnable, 120L)
@@ -747,19 +797,40 @@ class PlayActivity : AppCompatActivity() {
 
     private fun captureFrameOnce(srv: CoopWebServer) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        val bmp = captureBitmap ?: return
         val handler = captureHandler ?: return
         if (!retroView.isAttachedToWindow || retroView.width <= 0 || retroView.height <= 0) return
         if (!retroView.holder.surface.isValid) return
         if (!captureBusy.compareAndSet(false, true)) return
 
+        val q = streamQualityMode
+        val capW = when (q) {
+            0 -> if (system == "GBA") 540 else 512
+            1 -> if (system == "GBA") 780 else 768
+            else -> if (system == "GBA") 540 else 512
+        }
+        val capH = when (q) {
+            0 -> if (system == "GBA") 360 else 384
+            1 -> if (system == "GBA") 520 else 576
+            else -> if (system == "GBA") 360 else 384
+        }
+
+        var bmp = captureBitmap
+        if (bmp == null || bmp.width != capW || bmp.height != capH) {
+            bmp = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
+            captureBitmap = bmp
+        }
+        val targetBmp = bmp
+        val format = if (q == 2) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+        val jpegQ = if (q == 1) 95 else 88
+        val mime = if (q == 2) "image/png" else "image/jpeg"
+
         runCatching {
-            PixelCopy.request(retroView, bmp, { result ->
+            PixelCopy.request(retroView, targetBmp, { result ->
                 try {
                     if (result == PixelCopy.SUCCESS && srv.isRunning()) {
-                        jpegStream.reset()
-                        if (bmp.compress(Bitmap.CompressFormat.JPEG, 55, jpegStream)) {
-                            srv.pushFrame(jpegStream.toByteArray())
+                        frameStream.reset()
+                        if (targetBmp.compress(format, jpegQ, frameStream)) {
+                            srv.pushFrame(frameStream.toByteArray(), mime)
                         }
                     }
                 } finally {
@@ -776,7 +847,6 @@ class PlayActivity : AppCompatActivity() {
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
-        captureBitmap?.recycle()
         captureBitmap = null
         captureBusy.set(false)
 
@@ -796,11 +866,8 @@ class PlayActivity : AppCompatActivity() {
     }
 
     private fun updateCoopChipStyle(running: Boolean, connected: Boolean) {
-        btnCoopChip.text = when {
-            connected -> "👥 2P ●"
-            running -> "👥 2P"
-            else -> "👥 2P"
-        }
+        btnCoopChip.text = if (connected) "👥 2P ●" else "👥 2P"
+        btnQualityChip.visibility = if (running) View.VISIBLE else View.GONE
         btnCoopChip.background = GradientDrawable().apply {
             val bg = when {
                 connected -> Color.parseColor("#CC15803D")
@@ -977,7 +1044,6 @@ class PlayActivity : AppCompatActivity() {
         val usableH = (screenH - insetTop - insetBottom).coerceAtLeast(1)
         val aspect = if (system == "GBA") 3f / 2f else 4f / 3f
 
-        // 1. Tự căn chiều cao hàng nút & cỡ font theo cạnh ngắn màn hình (chuẩn cho mọi máy 16:9 -> 21:9)
         val shoulderH = (usableH * 0.095f).toInt().coerceIn(dp(28), dp(46))
         val metaH = (usableH * 0.080f).toInt().coerceIn(dp(24), dp(38))
         val chipH = (usableH * 0.078f).toInt().coerceIn(dp(24), dp(36))
@@ -994,17 +1060,18 @@ class PlayActivity : AppCompatActivity() {
         metaButtons.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, metaFontPx) }
         bottomChips.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, chipFontPx) }
 
-        val pauseW = (chipH * 2.65f).toInt()
-        val coopW = (chipH * 2.25f).toInt()
+        val pauseW = (chipH * 2.55f).toInt()
+        val coopW = (chipH * 2.20f).toInt()
+        val qualW = (chipH * 2.45f).toInt()
         (btnPauseChip.layoutParams as LinearLayout.LayoutParams).width = pauseW
         (btnCoopChip.layoutParams as LinearLayout.LayoutParams).width = coopW
+        (btnQualityChip.layoutParams as LinearLayout.LayoutParams).width = qualW
         (centerBottomBar.layoutParams as FrameLayout.LayoutParams).apply {
             height = chipH
             bottomMargin = insetBottom + dp(6)
         }
         centerBottomBar.requestLayout()
 
-        // 2. Tự căn chiều rộng 2 cụm phím theo tỷ lệ cạnh ngắn (màn dài 19.5:9 / 21:9 đặt hẳn ngoài dải đen)
         val panelRatio = when (padSizeIndex) {
             0 -> 0.42f
             1 -> 0.48f
@@ -1031,7 +1098,6 @@ class PlayActivity : AppCompatActivity() {
         dpadView.invalidate()
         actionPadView.invalidate()
 
-        // 3. Căn khung hình game sạch sẽ giữa 2 cụm phím và phía trên thanh PAUSE/2P
         val bottomReserve = chipH + dp(14)
         val (targetW, targetH, bottomOffset) = if (zoomMode != 0) {
             val h = usableH
