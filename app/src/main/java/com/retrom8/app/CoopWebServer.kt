@@ -191,6 +191,17 @@ class CoopWebServer(
                     handleWebSocket(socket, input, output, headers["sec-websocket-key"] ?: return)
                 }
                 path == "/stream" -> handleMjpegStream(socket, output)
+                path == "/icon.svg" -> {
+                    val svg = buildIconSvg().toByteArray(Charsets.UTF_8)
+                    val resp = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: image/svg+xml\r\n" +
+                        "Content-Length: ${svg.size}\r\n" +
+                        "Cache-Control: public, max-age=86400\r\n" +
+                        "Connection: close\r\n\r\n"
+                    output.write(resp.toByteArray(Charsets.US_ASCII))
+                    output.write(svg)
+                    output.flush()
+                }
                 path == "/" || path == "/index.html" -> {
                     val html = buildControllerHtml().toByteArray(Charsets.UTF_8)
                     val resp = "HTTP/1.1 200 OK\r\n" +
@@ -239,7 +250,7 @@ class CoopWebServer(
         try {
             socket.soTimeout = 0
             val header = "HTTP/1.1 200 OK\r\n" +
-                "Content-Type: multipart/x-mixed-replace; boundary=retrom8frame\r\n" +
+                "Content-Type: multipart/x-mixed-replace; boundary=retroboxframe\r\n" +
                 "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n" +
                 "Pragma: no-cache\r\n" +
                 "Connection: close\r\n\r\n"
@@ -264,7 +275,7 @@ class CoopWebServer(
                     lastSent = ver
                 }
                 if (frame != null && frame.data.isNotEmpty()) {
-                    val partHeader = "--retrom8frame\r\n" +
+                    val partHeader = "--retroboxframe\r\n" +
                         "Content-Type: ${frame.mime}\r\n" +
                         "Content-Length: ${frame.data.size}\r\n\r\n"
                     output.write(partHeader.toByteArray(Charsets.US_ASCII))
@@ -402,6 +413,32 @@ class CoopWebServer(
         return out.toString()
     }
 
+    private fun buildIconSvg(): String {
+        val sb = StringBuilder(1400)
+        sb.appendLine("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'>")
+        sb.appendLine("<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>")
+        sb.appendLine("<stop offset='0%' stop-color='#1E1B3A'/>")
+        sb.appendLine("<stop offset='50%' stop-color='#12121F'/>")
+        sb.appendLine("<stop offset='100%' stop-color='#2D1024'/>")
+        sb.appendLine("</linearGradient></defs>")
+        sb.appendLine("<rect width='108' height='108' rx='24' fill='url(#g)'/>")
+        sb.appendLine("<circle cx='54' cy='54' r='36' fill='none' stroke='#D81B60' stroke-opacity='0.25' stroke-width='1.5'/>")
+        sb.appendLine("<path fill='#E53935' d='M28.5 42V39.8Q28.5 38.2 30.2 38.2H40.8Q42.2 38.2 42.2 39.8V42Z'/>")
+        sb.appendLine("<path fill='#E53935' d='M65.8 42V39.8Q65.8 38.2 67.2 38.2H77.8Q79.5 38.2 79.5 39.8V42Z'/>")
+        sb.appendLine("<path fill='#EEF2F8' stroke='#CBD5E1' stroke-width='0.8' d='M35 41H73A13 13 0 0 1 73 67C68 67 66 63 62 63H46C42 63 40 67 35 67A13 13 0 0 1 35 41Z'/>")
+        sb.appendLine("<circle cx='35' cy='54' r='9.5' fill='#DCE3EE'/>")
+        sb.appendLine("<circle cx='73' cy='54' r='9.5' fill='#DCE3EE'/>")
+        sb.appendLine("<path fill='#1E2233' d='M32.5 47.5Q32.5 46.5 33.5 46.5H36.5Q37.5 46.5 37.5 47.5V51.5H41.5Q42.5 51.5 42.5 52.5V55.5Q42.5 56.5 41.5 56.5H37.5V60.5Q37.5 61.5 36.5 61.5H33.5Q32.5 61.5 32.5 60.5V56.5H28.5Q27.5 56.5 27.5 55.5V52.5Q27.5 51.5 28.5 51.5H32.5Z'/>")
+        sb.appendLine("<line x1='48' y1='56.8' x2='51.8' y2='53.4' stroke='#64748B' stroke-width='2.2' stroke-linecap='round'/>")
+        sb.appendLine("<line x1='55.2' y1='56.8' x2='59' y2='53.4' stroke='#64748B' stroke-width='2.2' stroke-linecap='round'/>")
+        sb.appendLine("<circle cx='73' cy='48.5' r='2.9' fill='#2563EB'/>")
+        sb.appendLine("<circle cx='67.5' cy='54' r='2.9' fill='#16A34A'/>")
+        sb.appendLine("<circle cx='78.5' cy='54' r='2.9' fill='#DC2626'/>")
+        sb.appendLine("<circle cx='73' cy='59.5' r='2.9' fill='#F59E0B'/>")
+        sb.appendLine("</svg>")
+        return sb.toString()
+    }
+
     private fun buildControllerHtml(): String {
         val safeName = escapeHtml(gameName)
         val isPs1 = system == "PS1"
@@ -429,7 +466,6 @@ class CoopWebServer(
         val badge = if (isGba) "XEM (GBA)" else "P2 • $system"
         val imgRender = if (isPs1) "auto" else "pixelated"
 
-        // Màu đậm nét chuẩn tay cầm cho từng hệ máy
         val btnTopCss = if (isPs1) "linear-gradient(145deg,#10B981,#047857);border-color:#6EE7B7" else "linear-gradient(145deg,#3B82F6,#1D4ED8);border-color:#93C5FD"
         val btnLeftCss = if (isPs1) "linear-gradient(145deg,#EC4899,#BE185D);border-color:#F9A8D4" else "linear-gradient(145deg,#22C55E,#15803D);border-color:#86EFAC"
         val btnRightCss = "linear-gradient(145deg,#EF4444,#B91C1C);border-color:#FCA5A5"
@@ -439,8 +475,11 @@ class CoopWebServer(
         sb.appendLine("<!DOCTYPE html><html lang='vi'><head><meta charset='utf-8'>")
         sb.appendLine("<meta name='viewport' content='width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover'>")
         sb.appendLine("<meta name='apple-mobile-web-app-capable' content='yes'>")
+        sb.appendLine("<meta name='apple-mobile-web-app-title' content='RetroBox 2P'>")
         sb.appendLine("<meta name='apple-mobile-web-app-status-bar-style' content='black-translucent'>")
-        sb.append("<title>RetroM8 2P - ").append(safeName).appendLine("</title><style>")
+        sb.appendLine("<link rel='icon' type='image/svg+xml' href='/icon.svg'>")
+        sb.appendLine("<link rel='apple-touch-icon' href='/icon.svg'>")
+        sb.append("<title>RetroBox 2P - ").append(safeName).appendLine("</title><style>")
         sb.appendLine(":root{--vw:100vw;--vh:100dvh;--side-w:210px;--pad:198px;--sh-h:38px;--meta-h:30px;--pad-pb:6px;--fs-sh:14px;--fs-meta:12px;--fs-btn:24px;--fs-arm:20px}")
         sb.appendLine("*{box-sizing:border-box;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;touch-action:none}")
         sb.appendLine(".allow-tap{touch-action:manipulation}")
@@ -494,7 +533,7 @@ class CoopWebServer(
         sb.appendLine("<div class='center'><div class='topbar'>")
         sb.append("<div class='pill'><span id='dot' class='dot'></span><span id='st'>").append(badge).appendLine("</span></div>")
         sb.appendLine("<div class='ctrlgrp'><button id='btnQual' class='tbtn q allow-tap'>🎬 NÉT</button><button id='btnSz' class='tbtn allow-tap'>CỠ: L</button><button id='btnOvl' class='tbtn allow-tap'>VỪA</button><button id='btnFs' class='tbtn allow-tap'>⛶</button></div>")
-        sb.appendLine("</div><img id='screen' src='/stream' alt='RetroM8'></div>")
+        sb.appendLine("</div><img id='screen' src='/stream' alt='RetroBox'></div>")
         sb.appendLine("<div class='side right'>")
         sb.appendLine(rightTopHtml)
         sb.appendLine("<div class='padzone'><div class='abxy'>")
@@ -506,8 +545,8 @@ class CoopWebServer(
         sb.append("var isGba=").append(isGba).append(",isPs1=").append(isPs1).append(",qualMode=").append(qualityMode).appendLine(";")
         sb.appendLine("var wrap=document.getElementById('wrap'),img=document.getElementById('screen');")
         sb.appendLine("var btnQual=document.getElementById('btnQual'),btnSz=document.getElementById('btnSz'),btnOvl=document.getElementById('btnOvl');")
-        sb.appendLine("var padSz=parseInt(localStorage.getItem('rm8_sz')||'1',10);if(isNaN(padSz)||padSz<0||padSz>2)padSz=1;")
-        sb.appendLine("var ovlMode=localStorage.getItem('rm8_ovl')==='1';")
+        sb.appendLine("var padSz=parseInt(localStorage.getItem('rb_sz')||'1',10);if(isNaN(padSz)||padSz<0||padSz>2)padSz=1;")
+        sb.appendLine("var ovlMode=localStorage.getItem('rb_ovl')==='1';")
         sb.appendLine("function clamp(v,mn,mx){return Math.max(mn,Math.min(mx,v));}")
         sb.appendLine("function updQualUi(){var lbs=['🎬 MƯỢT','🎬 NÉT','🎬 MAX'];btnQual.textContent=lbs[qualMode]||lbs[1];if(qualMode===2)img.classList.add('raw');else img.classList.remove('raw');}")
         sb.appendLine("function updCtrlUi(){var sl=['CỠ: M','CỠ: L','CỠ: XL'];btnSz.textContent=sl[padSz]||sl[1];btnOvl.textContent=ovlMode?'TRÀN':'VỪA';}")
@@ -569,8 +608,8 @@ class CoopWebServer(
         sb.appendLine("var ws=null,dot=document.getElementById('dot'),st=document.getElementById('st');")
         sb.append("var baseLabel='").append(badge).appendLine("';")
         sb.appendLine("var turboTimers={TA:null,TB:null},turboState={TA:false,TB:false};")
-        sb.appendLine("btnSz.addEventListener('click',function(){padSz=(padSz+1)%3;localStorage.setItem('rm8_sz',String(padSz));updCtrlUi();syncVp();});")
-        sb.appendLine("btnOvl.addEventListener('click',function(){ovlMode=!ovlMode;localStorage.setItem('rm8_ovl',ovlMode?'1':'0');updCtrlUi();syncVp();});")
+        sb.appendLine("btnSz.addEventListener('click',function(){padSz=(padSz+1)%3;localStorage.setItem('rb_sz',String(padSz));updCtrlUi();syncVp();});")
+        sb.appendLine("btnOvl.addEventListener('click',function(){ovlMode=!ovlMode;localStorage.setItem('rb_ovl',ovlMode?'1':'0');updCtrlUi();syncVp();});")
         sb.appendLine("btnQual.addEventListener('click',function(){qualMode=(qualMode+1)%3;updQualUi();sendRaw('Q:'+qualMode);});")
         sb.appendLine("document.getElementById('btnPortrait').addEventListener('click',function(){document.getElementById('rotHint').classList.remove('rot');syncVp();});")
         sb.appendLine("document.getElementById('btnCloseTip').addEventListener('click',function(){document.getElementById('fsTip').classList.remove('open');});")
