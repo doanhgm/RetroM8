@@ -27,20 +27,29 @@ class CoopWebServer(
     private val system: String,
     private val gameName: String,
     private val accentHex: String,
+    initialQuality: Int = 1,
     private val onP2Key: (keyCode: Int, pressed: Boolean) -> Unit,
-    private val onPlayerCountChanged: (count: Int) -> Unit
+    private val onPlayerCountChanged: (count: Int) -> Unit,
+    private val onQualityChanged: (mode: Int) -> Unit = {}
 ) {
+    private class StreamFrame(val data: ByteArray, val mime: String)
+    private class WsClient(val output: OutputStream, val lock: Any = Any())
+
     private val running = AtomicBoolean(false)
     private val executor = Executors.newCachedThreadPool()
     private val activeSockets = CopyOnWriteArraySet<Socket>()
+    private val wsClients = CopyOnWriteArraySet<WsClient>()
 
-    private val latestFrame = AtomicReference<ByteArray?>(null)
+    private val latestFrame = AtomicReference<StreamFrame?>(null)
     private val frameVersion = AtomicLong(0L)
     private val frameLock = ReentrantLock()
     private val frameCondition = frameLock.newCondition()
 
     private val streamWatchers = AtomicInteger(0)
     private val playerConnections = AtomicInteger(0)
+
+    @Volatile
+    private var qualityMode = initialQuality.coerceIn(0, 2)
 
     private var serverSocket: ServerSocket? = null
     var port: Int = 8088
@@ -75,6 +84,7 @@ class CoopWebServer(
         runCatching { serverSocket?.close() }
         serverSocket = null
         frameLock.withLock { frameCondition.signalAll() }
+        wsClients.clear()
         activeSockets.forEach { runCatching { it.close() } }
         activeSockets.clear()
         streamWatchers.set(0)
@@ -95,11 +105,40 @@ class CoopWebServer(
         return "http://$ip:$port"
     }
 
-    fun pushFrame(jpegBytes: ByteArray) {
+    fun setQualityMode(mode: Int) {
+        val q = mode.coerceIn(0, 2)
+        qualityMode = q
+        broadcastQuality(q)
+    }
+
+    fun pushFrame(bytes: ByteArray, mimeType: String = "image/jpeg") {
         if (!running.get()) return
-        latestFrame.set(jpegBytes)
+        latestFrame.set(StreamFrame(bytes, mimeType))
         frameVersion.incrementAndGet()
         frameLock.withLock { frameCondition.signalAll() }
+    }
+
+    private fun broadcastQuality(q: Int) {
+        if (!running.get()) return
+        val msg = "Q:$q"
+        wsClients.forEach { client ->
+            runCatching {
+                executor.execute { sendWsText(client, msg) }
+            }
+        }
+    }
+
+    private fun sendWsText(client: WsClient, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > 125) return
+        synchronized(client.lock) {
+            runCatching {
+                client.output.write(0x81)
+                client.output.write(bytes.size)
+                client.output.write(bytes)
+                client.output.flush()
+            }
+        }
     }
 
     private fun findLocalIpv4(): String? {
@@ -209,7 +248,7 @@ class CoopWebServer(
 
             var lastSent = -1L
             while (running.get() && !socket.isClosed) {
-                var frame: ByteArray? = null
+                var frame: StreamFrame? = null
                 var ver = frameVersion.get()
                 if (ver == lastSent || latestFrame.get() == null) {
                     frameLock.withLock {
@@ -224,12 +263,12 @@ class CoopWebServer(
                     frame = latestFrame.get()
                     lastSent = ver
                 }
-                if (frame != null && frame.isNotEmpty()) {
+                if (frame != null && frame.data.isNotEmpty()) {
                     val partHeader = "--retrom8frame\r\n" +
-                        "Content-Type: image/jpeg\r\n" +
-                        "Content-Length: ${frame.size}\r\n\r\n"
+                        "Content-Type: ${frame.mime}\r\n" +
+                        "Content-Length: ${frame.data.size}\r\n\r\n"
                     output.write(partHeader.toByteArray(Charsets.US_ASCII))
-                    output.write(frame)
+                    output.write(frame.data)
                     output.write("\r\n".toByteArray(Charsets.US_ASCII))
                     output.flush()
                 }
@@ -256,6 +295,10 @@ class CoopWebServer(
             "Sec-WebSocket-Accept: $accept\r\n\r\n"
         output.write(handshake.toByteArray(Charsets.US_ASCII))
         output.flush()
+
+        val wsClient = WsClient(output)
+        wsClients.add(wsClient)
+        sendWsText(wsClient, "Q:$qualityMode")
 
         val heldKeys = HashSet<Int>()
         onPlayerCountChanged(playerConnections.incrementAndGet())
@@ -284,15 +327,24 @@ class CoopWebServer(
                 when (opcode) {
                     0x8 -> break
                     0x9 -> if (payload.size <= 125) {
-                        output.write(0x8A)
-                        output.write(payload.size)
-                        output.write(payload)
-                        output.flush()
+                        synchronized(wsClient.lock) {
+                            output.write(0x8A)
+                            output.write(payload.size)
+                            output.write(payload)
+                            output.flush()
+                        }
                     }
                     0x1 -> {
                         val msg = String(payload, Charsets.UTF_8).trim()
                         if (msg == "REL") {
                             releaseAll(heldKeys)
+                        } else if (msg.length >= 3 && msg[0] == 'Q' && msg[1] == ':') {
+                            val q = msg.substring(2).toIntOrNull()
+                            if (q != null && q in 0..2) {
+                                qualityMode = q
+                                onQualityChanged(q)
+                                broadcastQuality(q)
+                            }
                         } else if (msg.length >= 3 && msg[1] == ':') {
                             val pressed = msg[0] == 'D'
                             val keyCode = mapButtonToKeyCode(msg.substring(2))
@@ -306,6 +358,7 @@ class CoopWebServer(
             }
         } catch (_: Exception) {
         } finally {
+            wsClients.remove(wsClient)
             releaseAll(heldKeys)
             onPlayerCountChanged(playerConnections.decrementAndGet().coerceAtLeast(0))
         }
@@ -373,59 +426,76 @@ class CoopWebServer(
         val lblBottom = if (isPs1) "×" else "B"
         val keyTop = if (isNes || isGba) "TA" else "X"
         val keyLeft = if (isNes || isGba) "TB" else "Y"
-        val badge = if (isGba) "XEM CHUNG (GBA)" else "P2 • $system"
+        val badge = if (isGba) "XEM (GBA)" else "P2 • $system"
+        val imgRender = if (isPs1) "auto" else "pixelated"
 
-        val sb = StringBuilder(8192)
+        // Màu đậm nét chuẩn tay cầm cho từng hệ máy
+        val btnTopCss = if (isPs1) "linear-gradient(145deg,#10B981,#047857);border-color:#6EE7B7" else "linear-gradient(145deg,#3B82F6,#1D4ED8);border-color:#93C5FD"
+        val btnLeftCss = if (isPs1) "linear-gradient(145deg,#EC4899,#BE185D);border-color:#F9A8D4" else "linear-gradient(145deg,#22C55E,#15803D);border-color:#86EFAC"
+        val btnRightCss = "linear-gradient(145deg,#EF4444,#B91C1C);border-color:#FCA5A5"
+        val btnBottomCss = if (isPs1) "linear-gradient(145deg,#3B82F6,#1D4ED8);border-color:#93C5FD" else "linear-gradient(145deg,#F59E0B,#B45309);border-color:#FDE68A"
+
+        val sb = StringBuilder(10240)
         sb.appendLine("<!DOCTYPE html><html lang='vi'><head><meta charset='utf-8'>")
         sb.appendLine("<meta name='viewport' content='width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover'>")
         sb.appendLine("<meta name='apple-mobile-web-app-capable' content='yes'>")
         sb.appendLine("<meta name='apple-mobile-web-app-status-bar-style' content='black-translucent'>")
         sb.append("<title>RetroM8 2P - ").append(safeName).appendLine("</title><style>")
-        sb.appendLine(":root{--vw:100vw;--vh:100dvh;--side-w:168px;--pad:140px;--sh-h:30px;--meta-h:24px;--pad-pb:10px;--fs-sh:12px;--fs-meta:10.5px;--fs-btn:16px;--fs-arm:13px}")
+        sb.appendLine(":root{--vw:100vw;--vh:100dvh;--side-w:210px;--pad:198px;--sh-h:38px;--meta-h:30px;--pad-pb:6px;--fs-sh:14px;--fs-meta:12px;--fs-btn:24px;--fs-arm:20px}")
         sb.appendLine("*{box-sizing:border-box;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;touch-action:none}")
         sb.appendLine(".allow-tap{touch-action:manipulation}")
-        sb.appendLine("html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;position:fixed;inset:0;background:#09090d;color:#fff;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;-webkit-text-size-adjust:100%}")
-        sb.appendLine(".wrap{position:fixed;top:0;left:0;width:var(--vw);height:var(--vh);display:flex;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);overflow:hidden}")
-        sb.appendLine(".side{width:var(--side-w);height:100%;display:flex;flex-direction:column;justify-content:flex-start;padding:4px 5px var(--pad-pb) 5px;gap:5px;flex-shrink:0;min-height:0}")
-        sb.appendLine(".center{flex:1;min-width:0;min-height:0;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;padding:2px}")
+        sb.appendLine("html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;position:fixed;inset:0;background:#08080c;color:#fff;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;-webkit-text-size-adjust:100%}")
+        sb.appendLine(".wrap{position:fixed;top:0;left:0;width:var(--vw);height:var(--vh);display:flex;padding-top:max(2px,env(safe-area-inset-top));padding-bottom:max(4px,calc(env(safe-area-inset-bottom) * 0.65));padding-left:max(4px,calc(env(safe-area-inset-left) * 0.55));padding-right:max(4px,calc(env(safe-area-inset-right) * 0.55));overflow:hidden}")
+        sb.appendLine(".side{width:var(--side-w);height:100%;display:flex;flex-direction:column;justify-content:flex-start;padding:3px 2px var(--pad-pb) 2px;gap:5px;flex-shrink:0;min-height:0;z-index:4}")
+        sb.appendLine(".center{flex:1;min-width:0;min-height:0;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;padding:2px 3px}")
+        sb.appendLine(".wrap.ovl .center{position:absolute;inset:0;width:100%;height:100%;padding:0;z-index:1}")
+        sb.appendLine(".wrap.ovl .side{position:absolute;top:0;bottom:0;height:100%;opacity:.76;padding-top:max(6px,env(safe-area-inset-top));padding-bottom:max(8px,env(safe-area-inset-bottom))}")
+        sb.appendLine(".wrap.ovl .side.left{left:max(4px,calc(env(safe-area-inset-left) * 0.55))}")
+        sb.appendLine(".wrap.ovl .side.right{right:max(4px,calc(env(safe-area-inset-right) * 0.55))}")
         sb.appendLine(".wrap.port{flex-wrap:wrap;align-content:flex-start}")
-        sb.appendLine(".wrap.port .center{order:-1;width:100%;flex:none;height:47%}")
-        sb.appendLine(".wrap.port .side{width:50%;height:53%}")
-        sb.appendLine(".topbar{position:absolute;top:4px;left:4px;right:4px;display:flex;justify-content:space-between;align-items:center;font-size:10px;z-index:5;pointer-events:none}")
-        sb.appendLine(".pill{background:rgba(14,14,22,.68);border:1px solid rgba(255,255,255,.16);border-radius:99px;padding:2px 7px;display:flex;align-items:center;gap:5px;pointer-events:auto}")
-        sb.appendLine(".dot{width:7px;height:7px;border-radius:50%;background:#ef4444;display:inline-block}.dot.ok{background:#22c55e}")
-        sb.appendLine(".fsbtn{background:rgba(18,18,28,.72);color:#e2e2ee;border:1px solid rgba(255,255,255,.18);border-radius:7px;padding:3px 7px;font-size:10px;font-weight:700;pointer-events:auto}")
-        sb.appendLine("#screen{width:100%;height:100%;max-height:100%;object-fit:contain;background:#000;border-radius:6px;border:1px solid #22222c;image-rendering:pixelated;image-rendering:crisp-edges}")
-        sb.appendLine(".row{display:flex;gap:4px;width:100%;flex-shrink:0}")
-        sb.appendLine(".sh,.meta{flex:1;height:var(--sh-h);background:#22222c;color:#fff;border:1.5px solid #444456;border-radius:9px;font-weight:700;font-size:var(--fs-sh);display:flex;align-items:center;justify-content:center;padding:0;line-height:1;white-space:nowrap}")
-        sb.appendLine(".sh.sub{color:#d8d8e8;font-size:var(--fs-meta)}")
-        sb.appendLine(".meta{height:var(--meta-h);font-size:var(--fs-meta);color:#d8d8e8}")
-        sb.append(".sh.on,.meta.on,.arm.on{background:").append(accentHex).appendLine(";border-color:#fff;color:#fff}")
-        sb.appendLine(".padzone{flex:1;display:flex;align-items:center;justify-content:center;min-height:0;overflow:hidden}")
+        sb.appendLine(".wrap.port .center{position:relative;order:-1;width:100%;flex:none;height:45%}")
+        sb.appendLine(".wrap.port .side{position:relative;width:50%;height:55%;opacity:1}")
+        sb.appendLine(".topbar{position:absolute;top:4px;left:4px;right:4px;display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:10px;z-index:8;pointer-events:none}")
+        sb.appendLine(".ctrlgrp{display:flex;align-items:center;gap:4px;pointer-events:auto}")
+        sb.appendLine(".pill{background:rgba(12,12,20,.82);border:1px solid rgba(255,255,255,.22);border-radius:99px;padding:3px 8px;display:flex;align-items:center;gap:5px;font-weight:700;pointer-events:auto}")
+        sb.appendLine(".dot{width:7px;height:7px;border-radius:50%;background:#ef4444;display:inline-block}.dot.ok{background:#22c55e;box-shadow:0 0 6px #22c55e}")
+        sb.appendLine(".tbtn{background:rgba(24,24,36,.88);color:#f4f4ff;border:1px solid rgba(255,255,255,.28);border-radius:7px;padding:4px 7px;font-size:10px;font-weight:800;line-height:1;white-space:nowrap}")
+        sb.appendLine(".tbtn.q{color:#FDE68A;border-color:rgba(253,230,138,.45)}")
+        sb.append("#screen{width:100%;height:100%;max-height:100%;object-fit:contain;background:#000;border-radius:6px;border:1px solid #262634;image-rendering:").append(imgRender).appendLine(";filter:contrast(1.08) saturate(1.18) brightness(1.02)}")
+        sb.appendLine("#screen.raw{filter:none}")
+        sb.appendLine(".row{display:flex;gap:5px;width:100%;flex-shrink:0}")
+        sb.appendLine(".sh,.meta{flex:1;height:var(--sh-h);background:linear-gradient(180deg,#343448,#20202e);color:#fff;border:1.8px solid #666984;border-radius:10px;font-weight:800;font-size:var(--fs-sh);display:flex;align-items:center;justify-content:center;padding:0;line-height:1;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.45)}")
+        sb.appendLine(".sh.sub{color:#f1f5f9;font-size:var(--fs-meta)}")
+        sb.appendLine(".meta{height:var(--meta-h);font-size:var(--fs-meta);color:#f1f5f9}")
+        sb.append(".sh.on,.meta.on,.arm.on{background:").append(accentHex).appendLine(";border-color:#fff;color:#fff;box-shadow:0 0 12px ").append(accentHex).appendLine("}")
+        sb.appendLine(".padzone{flex:1;display:flex;align-items:center;justify-content:center;min-height:0;overflow:visible}")
         sb.appendLine(".dpad{position:relative;width:var(--pad);height:var(--pad)}")
-        sb.appendLine(".arm{position:absolute;background:#23232e;border:1.5px solid #454558;border-radius:9px;display:flex;align-items:center;justify-content:center;color:#9ea0b6;font-size:var(--fs-arm);font-weight:700;pointer-events:none}")
-        sb.appendLine(".arm.u{top:0;left:33%;width:34%;height:38%}.arm.d{bottom:0;left:33%;width:34%;height:38%}")
-        sb.appendLine(".arm.l{left:0;top:33%;width:38%;height:34%}.arm.r{right:0;top:33%;width:38%;height:34%}")
-        sb.appendLine(".arm.c{left:33%;top:33%;width:34%;height:34%;border:none;border-radius:0;background:#23232e}")
+        sb.appendLine(".arm{position:absolute;background:linear-gradient(180deg,#36364a,#222230);border:2px solid #6b6e8a;border-radius:12px;display:flex;align-items:center;justify-content:center;color:#f1f5f9;font-size:var(--fs-arm);font-weight:800;pointer-events:none;box-shadow:0 3px 8px rgba(0,0,0,.5)}")
+        sb.appendLine(".arm.u{top:0;left:30.5%;width:39%;height:41%}.arm.d{bottom:0;left:30.5%;width:39%;height:41%}")
+        sb.appendLine(".arm.l{left:0;top:30.5%;width:41%;height:39%}.arm.r{right:0;top:30.5%;width:41%;height:39%}")
+        sb.appendLine(".arm.c{left:30.5%;top:30.5%;width:39%;height:39%;border:none;border-radius:0;background:#2a2a3a;box-shadow:none}")
         sb.appendLine(".abxy{position:relative;width:var(--pad);height:var(--pad)}")
-        sb.appendLine(".btn{position:absolute;width:39%;height:39%;border-radius:50%;border:2px solid rgba(255,255,255,.35);color:#fff;font-weight:800;font-size:var(--fs-btn);display:flex;align-items:center;justify-content:center;background:#282836;padding:0;line-height:1}")
-        sb.appendLine(".btn.top{top:0;left:30.5%;background:#2d4a7a}.btn.left{left:0;top:30.5%;background:#3a6b48}")
-        sb.appendLine(".btn.right{right:0;top:30.5%;background:#9e2a3b}.btn.bottom{bottom:0;left:30.5%;background:#9c6b1f}")
-        sb.appendLine(".btn.on{filter:brightness(1.45);border-color:#fff;transform:scale(.94)}")
+        sb.appendLine(".btn{position:absolute;width:41.5%;height:41.5%;border-radius:50%;border:2.2px solid rgba(255,255,255,.55);color:#fff;font-weight:900;font-size:var(--fs-btn);display:flex;align-items:center;justify-content:center;padding:0;line-height:1;text-shadow:0 1px 3px rgba(0,0,0,.55);box-shadow:0 4px 10px rgba(0,0,0,.5),inset 0 2px 4px rgba(255,255,255,.28)}")
+        sb.append(".btn.top{top:0;left:29.25%;background:").append(btnTopCss).appendLine("}")
+        sb.append(".btn.left{left:0;top:29.25%;background:").append(btnLeftCss).appendLine("}")
+        sb.append(".btn.right{right:0;top:29.25%;background:").append(btnRightCss).appendLine("}")
+        sb.append(".btn.bottom{bottom:0;left:29.25%;background:").append(btnBottomCss).appendLine("}")
+        sb.appendLine(".btn.on{filter:brightness(1.38);border-color:#fff;transform:scale(.93);box-shadow:0 0 14px rgba(255,255,255,.55)}")
         sb.appendLine(".hint{position:fixed;inset:0;background:rgba(8,8,12,.94);z-index:20;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:20px;gap:10px}")
         sb.appendLine(".hint.open{display:flex}")
         sb.append(".hint button{background:").append(accentHex).appendLine(";color:#fff;border:none;border-radius:10px;padding:9px 18px;font-weight:700;font-size:13.5px}")
         sb.appendLine("@media (orientation:portrait){.hint.rot{display:flex}}")
         sb.appendLine("</style></head><body>")
-        sb.appendLine("<div id='rotHint' class='hint rot'><div style='font-size:32px'>📱↻</div><div style='font-size:16px;font-weight:700'>Xoay ngang điện thoại để chơi P2</div><div style='font-size:12.5px;color:#b8b8c8'>Màn hình game + tay cầm sẽ bung rộng và căn vừa ngón cái</div><button id='btnPortrait' class='allow-tap'>Vẫn chơi màn dọc</button></div>")
+        sb.appendLine("<div id='rotHint' class='hint rot'><div style='font-size:32px'>📱↻</div><div style='font-size:16px;font-weight:700'>Xoay ngang điện thoại để chơi P2</div><div style='font-size:12.5px;color:#b8b8c8'>Phím to, đậm màu và tự căn vừa mọi tỷ lệ màn hình</div><button id='btnPortrait' class='allow-tap'>Vẫn chơi màn dọc</button></div>")
         sb.appendLine("<div id='fsTip' class='hint'><div style='font-size:15px;font-weight:700'>Ẩn thanh địa chỉ trên Safari iPhone</div><div style='font-size:12.5px;color:#d0d0e0;max-width:340px;line-height:1.5'>1) <b>Ẩn nhanh:</b> Bấm biểu tượng góc trái thanh địa chỉ → chọn <b>Ẩn thanh công cụ</b>.<br>2) <b>Full màn 100%:</b> Bấm <b>Chia sẻ (↑)</b> → <b>Thêm vào MH chính</b> rồi mở từ biểu tượng mới tạo.</div><button id='btnCloseTip' class='allow-tap'>Đã hiểu</button></div>")
-        sb.appendLine("<div id='wrap' class='wrap'><div class='side'>")
+        sb.appendLine("<div id='wrap' class='wrap'><div class='side left'>")
         sb.appendLine(leftTopHtml)
         sb.appendLine("<div class='padzone'><div id='dpad' class='dpad'><div id='du' class='arm u'>▲</div><div id='dd' class='arm d'>▼</div><div id='dl' class='arm l'>◀</div><div id='dr' class='arm r'>▶</div><div class='arm c'></div></div></div></div>")
         sb.appendLine("<div class='center'><div class='topbar'>")
         sb.append("<div class='pill'><span id='dot' class='dot'></span><span id='st'>").append(badge).appendLine("</span></div>")
-        sb.appendLine("<button id='btnFs' class='fsbtn allow-tap'>⛶ Toàn màn</button></div><img id='screen' src='/stream' alt='RetroM8'></div>")
-        sb.appendLine("<div class='side'>")
+        sb.appendLine("<div class='ctrlgrp'><button id='btnQual' class='tbtn q allow-tap'>🎬 NÉT</button><button id='btnSz' class='tbtn allow-tap'>CỠ: L</button><button id='btnOvl' class='tbtn allow-tap'>VỪA</button><button id='btnFs' class='tbtn allow-tap'>⛶</button></div>")
+        sb.appendLine("</div><img id='screen' src='/stream' alt='RetroM8'></div>")
+        sb.appendLine("<div class='side right'>")
         sb.appendLine(rightTopHtml)
         sb.appendLine("<div class='padzone'><div class='abxy'>")
         sb.append("<button class='btn top' data-k='").append(keyTop).append("'>").append(lblTop).appendLine("</button>")
@@ -433,9 +503,14 @@ class CoopWebServer(
         sb.append("<button class='btn right' data-k='A'>").append(lblRight).appendLine("</button>")
         sb.append("<button class='btn bottom' data-k='B'>").append(lblBottom).appendLine("</button>")
         sb.appendLine("</div></div></div></div><script>")
-        sb.append("var isGba=").append(isGba).append(",isPs1=").append(isPs1).appendLine(";")
-        sb.appendLine("var wrap=document.getElementById('wrap');")
+        sb.append("var isGba=").append(isGba).append(",isPs1=").append(isPs1).append(",qualMode=").append(qualityMode).appendLine(";")
+        sb.appendLine("var wrap=document.getElementById('wrap'),img=document.getElementById('screen');")
+        sb.appendLine("var btnQual=document.getElementById('btnQual'),btnSz=document.getElementById('btnSz'),btnOvl=document.getElementById('btnOvl');")
+        sb.appendLine("var padSz=parseInt(localStorage.getItem('rm8_sz')||'1',10);if(isNaN(padSz)||padSz<0||padSz>2)padSz=1;")
+        sb.appendLine("var ovlMode=localStorage.getItem('rm8_ovl')==='1';")
         sb.appendLine("function clamp(v,mn,mx){return Math.max(mn,Math.min(mx,v));}")
+        sb.appendLine("function updQualUi(){var lbs=['🎬 MƯỢT','🎬 NÉT','🎬 MAX'];btnQual.textContent=lbs[qualMode]||lbs[1];if(qualMode===2)img.classList.add('raw');else img.classList.remove('raw');}")
+        sb.appendLine("function updCtrlUi(){var sl=['CỠ: M','CỠ: L','CỠ: XL'];btnSz.textContent=sl[padSz]||sl[1];btnOvl.textContent=ovlMode?'TRÀN':'VỪA';}")
         sb.appendLine("function syncVp(){")
         sb.appendLine("  var vv=window.visualViewport;")
         sb.appendLine("  var w=Math.floor(vv?vv.width:window.innerWidth);")
@@ -446,43 +521,46 @@ class CoopWebServer(
         sb.appendLine("  var pl=parseFloat(cs.paddingLeft)||0,pr=parseFloat(cs.paddingRight)||0;")
         sb.appendLine("  var pt=parseFloat(cs.paddingTop)||0,pb=parseFloat(cs.paddingBottom)||0;")
         sb.appendLine("  var iw=Math.max(240,w-pl-pr),ih=Math.max(170,h-pt-pb);")
+        sb.appendLine("  var scaleMul=[0.88,1.04,1.18][padSz]||1.04;")
         sb.appendLine("  var sideW,shH,metaH,padPb,padSize;")
         sb.appendLine("  if(ih>iw){")
-        sb.appendLine("    wrap.classList.add('port');")
+        sb.appendLine("    wrap.classList.add('port');wrap.classList.remove('ovl');")
         sb.appendLine("    sideW=Math.floor(iw/2);")
-        sb.appendLine("    var ch=Math.floor(ih*0.53);")
-        sb.appendLine("    shH=Math.round(clamp(ch*0.13,24,38));")
-        sb.appendLine("    metaH=Math.round(clamp(ch*0.10,20,30));")
-        sb.appendLine("    padPb=10;")
-        sb.appendLine("    var topU=isPs1?(shH+metaH+14):(shH+10);")
-        sb.appendLine("    var pzH=Math.max(82,ch-topU-padPb-8);")
-        sb.appendLine("    padSize=Math.round(clamp(Math.min(sideW-18,pzH*0.88),88,176));")
+        sb.appendLine("    var ch=Math.floor(ih*0.55);")
+        sb.appendLine("    shH=Math.round(clamp(ch*0.145,28,46));")
+        sb.appendLine("    metaH=Math.round(clamp(ch*0.11,24,38));")
+        sb.appendLine("    padPb=8;")
+        sb.appendLine("    var topU=isPs1?(shH+metaH+12):(shH+8);")
+        sb.appendLine("    var pzH=Math.max(100,ch-topU-padPb-4);")
+        sb.appendLine("    padSize=Math.round(clamp(Math.min(sideW-6,pzH*0.95)*scaleMul,106,sideW-4));")
         sb.appendLine("  }else{")
         sb.appendLine("    wrap.classList.remove('port');")
+        sb.appendLine("    if(ovlMode)wrap.classList.add('ovl');else wrap.classList.remove('ovl');")
         sb.appendLine("    var asp=isGba?1.5:1.3333;")
-        sb.appendLine("    var minS=Math.max(122,Math.min(iw*0.24,ih*0.46));")
-        sb.appendLine("    var maxS=Math.min(235,iw*0.30);")
+        sb.appendLine("    var baseMin=Math.max(156,Math.min(iw*0.265,ih*0.58))*scaleMul;")
+        sb.appendLine("    var maxS=Math.min(285,iw*(ovlMode?0.36:0.325));")
         sb.appendLine("    var freeS=Math.floor((iw-ih*asp)/2);")
-        sb.appendLine("    sideW=Math.round(clamp(freeS,minS,maxS));")
-        sb.appendLine("    shH=Math.round(clamp(ih*(isPs1?0.115:0.135),24,38));")
-        sb.appendLine("    metaH=Math.round(clamp(ih*0.095,20,30));")
-        sb.appendLine("    padPb=Math.round(clamp(ih*0.05,8,20));")
-        sb.appendLine("    var topU2=isPs1?(shH+metaH+14):(shH+10);")
-        sb.appendLine("    var pzH2=Math.max(76,ih-topU2-padPb-8);")
-        sb.appendLine("    padSize=Math.round(clamp(Math.min(sideW-14,pzH2*0.92),82,178));")
+        sb.appendLine("    sideW=Math.round(clamp(ovlMode?baseMin:Math.max(freeS,baseMin),148,maxS));")
+        sb.appendLine("    shH=Math.round(clamp(ih*(isPs1?0.125:0.15),28,46));")
+        sb.appendLine("    metaH=Math.round(clamp(ih*0.105,24,38));")
+        sb.appendLine("    padPb=Math.round(clamp(ih*0.02,4,10));")
+        sb.appendLine("    var topU2=isPs1?(shH+metaH+12):(shH+8);")
+        sb.appendLine("    var pzH2=Math.max(96,ih-topU2-padPb-4);")
+        sb.appendLine("    padSize=Math.round(clamp(Math.min(sideW-2,pzH2*0.98),110,256));")
         sb.appendLine("  }")
         sb.appendLine("  stEl.setProperty('--side-w',sideW+'px');")
         sb.appendLine("  stEl.setProperty('--sh-h',shH+'px');")
         sb.appendLine("  stEl.setProperty('--meta-h',metaH+'px');")
         sb.appendLine("  stEl.setProperty('--pad-pb',padPb+'px');")
         sb.appendLine("  stEl.setProperty('--pad',padSize+'px');")
-        sb.appendLine("  stEl.setProperty('--fs-sh',Math.round(clamp(shH*0.39,10,14))+'px');")
-        sb.appendLine("  stEl.setProperty('--fs-meta',Math.round(clamp(metaH*0.40,9,12.5))+'px');")
-        sb.appendLine("  stEl.setProperty('--fs-btn',Math.round(clamp(padSize*0.125,12,20))+'px');")
-        sb.appendLine("  stEl.setProperty('--fs-arm',Math.round(clamp(padSize*0.105,11,17))+'px');")
+        sb.appendLine("  stEl.setProperty('--fs-sh',Math.round(clamp(shH*0.42,11,17))+'px');")
+        sb.appendLine("  stEl.setProperty('--fs-meta',Math.round(clamp(metaH*0.42,10,14.5))+'px');")
+        sb.appendLine("  stEl.setProperty('--fs-btn',Math.round(clamp(padSize*0.165,16,32))+'px');")
+        sb.appendLine("  stEl.setProperty('--fs-arm',Math.round(clamp(padSize*0.14,14,26))+'px');")
         sb.appendLine("  window.scrollTo(0,0);")
         sb.appendLine("}")
-        sb.appendLine("syncVp();window.addEventListener('resize',syncVp);window.addEventListener('orientationchange',function(){setTimeout(syncVp,120);setTimeout(syncVp,380);});")
+        sb.appendLine("updQualUi();updCtrlUi();syncVp();")
+        sb.appendLine("window.addEventListener('resize',syncVp);window.addEventListener('orientationchange',function(){setTimeout(syncVp,120);setTimeout(syncVp,380);});")
         sb.appendLine("if(window.visualViewport){window.visualViewport.addEventListener('resize',syncVp);window.visualViewport.addEventListener('scroll',syncVp);}")
         sb.appendLine("['gesturestart','gesturechange','gestureend'].forEach(function(ev){document.addEventListener(ev,function(e){e.preventDefault();},{passive:false});});")
         sb.appendLine("document.addEventListener('dblclick',function(e){e.preventDefault();},{passive:false});")
@@ -491,6 +569,9 @@ class CoopWebServer(
         sb.appendLine("var ws=null,dot=document.getElementById('dot'),st=document.getElementById('st');")
         sb.append("var baseLabel='").append(badge).appendLine("';")
         sb.appendLine("var turboTimers={TA:null,TB:null},turboState={TA:false,TB:false};")
+        sb.appendLine("btnSz.addEventListener('click',function(){padSz=(padSz+1)%3;localStorage.setItem('rm8_sz',String(padSz));updCtrlUi();syncVp();});")
+        sb.appendLine("btnOvl.addEventListener('click',function(){ovlMode=!ovlMode;localStorage.setItem('rm8_ovl',ovlMode?'1':'0');updCtrlUi();syncVp();});")
+        sb.appendLine("btnQual.addEventListener('click',function(){qualMode=(qualMode+1)%3;updQualUi();sendRaw('Q:'+qualMode);});")
         sb.appendLine("document.getElementById('btnPortrait').addEventListener('click',function(){document.getElementById('rotHint').classList.remove('rot');syncVp();});")
         sb.appendLine("document.getElementById('btnCloseTip').addEventListener('click',function(){document.getElementById('fsTip').classList.remove('open');});")
         sb.appendLine("document.getElementById('btnFs').addEventListener('click',function(){var el=document.documentElement;if(el.requestFullscreen){el.requestFullscreen().catch(function(){document.getElementById('fsTip').classList.add('open');});}else if(el.webkitRequestFullscreen){el.webkitRequestFullscreen();}else{document.getElementById('fsTip').classList.add('open');}});")
@@ -502,9 +583,10 @@ class CoopWebServer(
         sb.appendLine("  sendRaw((on?'D:':'U:')+k);}")
         sb.appendLine("function connectWs(){var p=(location.protocol==='https:')?'wss://':'ws://';ws=new WebSocket(p+location.host+'/ws');")
         sb.appendLine("  ws.onopen=function(){dot.classList.add('ok');st.textContent=baseLabel;};")
+        sb.appendLine("  ws.onmessage=function(ev){var m=String(ev.data||'').trim();if(m.indexOf('Q:')===0){var n=parseInt(m.substring(2),10);if(!isNaN(n)&&n>=0&&n<=2){qualMode=n;updQualUi();}}};")
         sb.appendLine("  ws.onclose=function(){dot.classList.remove('ok');st.textContent='Mất kết nối...';setTimeout(connectWs,1200);};")
         sb.appendLine("  ws.onerror=function(){try{ws.close();}catch(e){}};}")
-        sb.appendLine("connectWs();var img=document.getElementById('screen');img.onerror=function(){setTimeout(function(){img.src='/stream?t='+Date.now();},1200);};")
+        sb.appendLine("connectWs();img.onerror=function(){setTimeout(function(){img.src='/stream?t='+Date.now();},1200);};")
         sb.appendLine("var btns=document.querySelectorAll('[data-k]');for(var i=0;i<btns.length;i++){(function(el){var k=el.getAttribute('data-k'),ac=false,tids={};")
         sb.appendLine("  function setOn(v){if(ac!==v){ac=v;if(v)el.classList.add('on');else el.classList.remove('on');setKey(k,v);}}")
         sb.appendLine("  el.addEventListener('touchstart',function(e){e.preventDefault();for(var j=0;j<e.changedTouches.length;j++){tids[e.changedTouches[j].identifier]=1;}setOn(true);},{passive:false});")
